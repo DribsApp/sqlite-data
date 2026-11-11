@@ -79,6 +79,22 @@
       _ syncEngine: SyncEngine,
       accountChanged changeType: CKSyncEngine.Event.AccountChange.ChangeType
     ) async
+
+    /// An event indicating that the default zone was deleted by another device or by iCloud.
+    ///
+    /// This happens, for example, when another device resets the iCloud data (a "reseed") and the
+    /// sync engine then removes the local rows that belonged to the deleted zone. CloudKit also
+    /// replays an old zone-deletion tombstone to a brand new device; in that case no local rows are
+    /// removed and `deletedRowCount` is `0`.
+    ///
+    /// This is not called for a deleted share zone, nor for an encrypted data reset. The default
+    /// implementation does nothing.
+    ///
+    /// - Parameters:
+    ///   - syncEngine: The sync engine that generates the event.
+    ///   - deletedRowCount: The number of rows in your synchronized tables that were deleted
+    ///     locally because of the zone deletion.
+    func syncEngine(_ syncEngine: SyncEngine, defaultZoneDeletedRemotely deletedRowCount: Int) async
   }
 
   @available(iOS 17, macOS 14, tvOS 17, watchOS 10, *)
@@ -98,5 +114,10 @@
         break
       }
     }
+
+    public func syncEngine(
+      _ syncEngine: SyncEngine,
+      defaultZoneDeletedRemotely deletedRowCount: Int
+    ) async {}
   }
 #endif

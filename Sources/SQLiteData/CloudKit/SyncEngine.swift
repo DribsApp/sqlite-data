@@ -1902,16 +1902,18 @@
       deletions: [(zoneID: CKRecordZone.ID, reason: CKDatabase.DatabaseChange.Deletion.Reason)],
       syncEngine: any SyncEngineProtocol
     ) async {
-      let defaultZoneDeleted =
+      let (defaultZoneDeleted, deletedRowCount) =
         await withErrorReporting(.sqliteDataCloudKitFailure) {
           try await userDatabase.write { db in
             var defaultZoneDeleted = false
+            var deletedRowCount = 0
             for (zoneID, reason) in deletions {
               switch reason {
               case .deleted, .purged:
-                try deleteRecords(in: zoneID, db: db)
+                let count = try deleteRecords(in: zoneID, db: db)
                 if zoneID == self.defaultZone.zoneID {
                   defaultZoneDeleted = true
+                  deletedRowCount += count
                 }
               case .encryptedDataReset:
                 try uploadRecords(in: zoneID, db: db)
@@ -1919,15 +1921,17 @@
                 reportIssue("Unknown deletion reason: \(reason)")
               }
             }
-            return defaultZoneDeleted
+            return (defaultZoneDeleted, deletedRowCount)
           }
         }
-        ?? false
+        ?? (false, 0)
       if defaultZoneDeleted {
         syncEngine.state.add(pendingDatabaseChanges: [.saveZone(self.defaultZone)])
+        await delegate?.syncEngine(self, defaultZoneDeletedRemotely: deletedRowCount)
       }
+      /// Deletes the user rows tracked by the zone's metadata and returns how many existed.
       @Sendable
-      func deleteRecords(in zoneID: CKRecordZone.ID, db: Database) throws {
+      func deleteRecords(in zoneID: CKRecordZone.ID, db: Database) throws -> Int {
         let recordTypes = Dictionary(
           grouping:
             try SyncMetadata
@@ -1939,16 +1943,22 @@
         .mapValues {
           $0.map(\.1)
         }
+        var deletedRowCount = 0
         for (recordType, primaryKeys) in recordTypes {
           guard let table = tablesByName[recordType]
           else { continue }
-          func open<T: PrimaryKeyedTable>(_: some SynchronizableTable<T>) {
+          func open<T: PrimaryKeyedTable>(_: some SynchronizableTable<T>) -> Int {
             withErrorReporting(.sqliteDataCloudKitFailure) {
+              let count =
+                try T.unscoped.where { #sql("\($0.primaryKey)").in(primaryKeys) }.count()
+                .fetchOne(db) ?? 0
               try T.unscoped.where { #sql("\($0.primaryKey)").in(primaryKeys) }.delete().execute(db)
-            }
+              return count
+            } ?? 0
           }
-          open(table)
+          deletedRowCount += open(table)
         }
+        return deletedRowCount
       }
       @Sendable
       func uploadRecords(in zoneID: CKRecordZone.ID, db: Database) throws {
