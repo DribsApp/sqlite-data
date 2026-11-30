@@ -364,6 +364,149 @@
         }
       }
 
+      // * A list and a reminder are synced; the app switches to an empty environment and calls
+      //   'reuploadAllRecords()'.
+      // * The reminder goes up without its list (the list's save is not in that round), so the
+      //   server answers 'referenceViolation'.
+      // => The reminder is not deleted locally, and it reaches the server once the list does.
+      @available(iOS 17, macOS 14, tvOS 17, watchOS 10, *)
+      @Test func reupload_childSentBeforeItsParent_isKeptAndUploaded() async throws {
+        try await userDatabase.userWrite { db in
+          try db.seed {
+            RemindersList(id: 1, title: "Personal")
+            Reminder(id: 1, title: "Get milk", remindersListID: 1)
+          }
+        }
+        try await syncEngine.processPendingRecordZoneChanges(scope: .private)
+
+        switchToEmptyEnvironment()
+        try await syncEngine.reuploadAllRecords()
+        try await syncEngine.processPendingDatabaseChanges(scope: .private)
+
+        syncEngine.private.state.remove(
+          pendingRecordZoneChanges: [.saveRecord(RemindersList.recordID(for: 1))]
+        )
+        try await syncEngine.processPendingRecordZoneChanges(scope: .private)
+        #expect(serverRecords().isEmpty)
+        try await userDatabase.read { db in
+          try #expect(Reminder.find(1).fetchOne(db)?.title == "Get milk")
+        }
+
+        try await syncEngine.processPendingRecordZoneChanges(scope: .private)
+
+        try await userDatabase.read { db in
+          try #expect(RemindersList.find(1).fetchCount(db) == 1)
+          try #expect(Reminder.find(1).fetchOne(db)?.title == "Get milk")
+        }
+        let listRecord = try #require(serverRecord(RemindersList.recordID(for: 1)))
+        let reminderRecord = try #require(serverRecord(Reminder.recordID(for: 1)))
+        #expect(reminderRecord.parent?.recordID == listRecord.recordID)
+      }
+
+      // * A list and a reminder are synced; the app switches to an empty environment and calls
+      //   'reuploadAllRecords()'.
+      // * The list reaches the server alone, and another device then deletes it there.
+      // * The reminder goes up and draws 'referenceViolation'; its parent is no longer on its way.
+      // => The reminder's save is dropped and reported, not retried, and the row is not deleted.
+      @available(iOS 17, macOS 14, tvOS 17, watchOS 10, *)
+      @Test func reupload_childWhoseParentIsNotOnItsWay_isDroppedNotDeleted() async throws {
+        try await userDatabase.userWrite { db in
+          try db.seed {
+            RemindersList(id: 1, title: "Personal")
+            Reminder(id: 1, title: "Get milk", remindersListID: 1)
+          }
+        }
+        try await syncEngine.processPendingRecordZoneChanges(scope: .private)
+
+        switchToEmptyEnvironment()
+        try await syncEngine.reuploadAllRecords()
+        try await syncEngine.processPendingDatabaseChanges(scope: .private)
+
+        syncEngine.private.state.remove(
+          pendingRecordZoneChanges: [.saveRecord(Reminder.recordID(for: 1))]
+        )
+        try await syncEngine.processPendingRecordZoneChanges(scope: .private)
+        #expect(serverRecord(RemindersList.recordID(for: 1)) != nil)
+        _ = try syncEngine.modifyRecords(
+          scope: .private,
+          deleting: [RemindersList.recordID(for: 1)]
+        )
+
+        syncEngine.private.state.add(
+          pendingRecordZoneChanges: [.saveRecord(Reminder.recordID(for: 1))]
+        )
+        try await withKnownIssue {
+          try await syncEngine.processPendingRecordZoneChanges(scope: .private)
+        } matching: { issue in
+          issue.description.contains(
+            "Dropped 1 unsent 'reminders' save after a non-retryable CloudKit error"
+          )
+        }
+        syncEngine.private.state.assertPendingRecordZoneChanges([])
+        try await userDatabase.read { db in
+          try #expect(Reminder.find(1).fetchOne(db)?.title == "Get milk")
+        }
+      }
+
+      // * A list and a reminder are synced; the app switches to an empty environment and calls
+      //   'reuploadAllRecords()'.
+      // * The list's save is dropped for good (a non-retryable error).
+      // * The reminder goes up alone and draws 'referenceViolation'.
+      // => The list is no longer on its way, so the reminder's save is dropped too, not retried
+      //    forever, and the row is not deleted.
+      @available(iOS 17, macOS 14, tvOS 17, watchOS 10, *)
+      @Test func reupload_childOfDroppedParent_isDroppedNotDeleted() async throws {
+        try await userDatabase.userWrite { db in
+          try db.seed {
+            RemindersList(id: 1, title: "Personal")
+            Reminder(id: 1, title: "Get milk", remindersListID: 1)
+          }
+        }
+        try await syncEngine.processPendingRecordZoneChanges(scope: .private)
+
+        switchToEmptyEnvironment()
+        try await syncEngine.reuploadAllRecords()
+        try await syncEngine.processPendingDatabaseChanges(scope: .private)
+
+        // CloudKit rejects the list's save for good; the sync engine drops it from its queue.
+        syncEngine.private.state.remove(
+          pendingRecordZoneChanges: [.saveRecord(RemindersList.recordID(for: 1))]
+        )
+        let listRecord = CKRecord(
+          recordType: RemindersList.tableName,
+          recordID: RemindersList.recordID(for: 1)
+        )
+        await withKnownIssue {
+          await syncEngine.handleEvent(
+            .sentRecordZoneChanges(
+              savedRecords: [],
+              failedRecordSaves: [(record: listRecord, error: CKError(.invalidArguments))],
+              deletedRecordIDs: [],
+              failedRecordDeletes: [:]
+            ),
+            syncEngine: syncEngine.private
+          )
+        } matching: { issue in
+          issue.description.contains(
+            "Dropped 1 unsent 'remindersLists' save after a non-retryable CloudKit error"
+          )
+        }
+
+        try await withKnownIssue {
+          try await syncEngine.processPendingRecordZoneChanges(scope: .private)
+        } matching: { issue in
+          issue.description.contains(
+            "Dropped 1 unsent 'reminders' save after a non-retryable CloudKit error"
+          )
+        }
+        syncEngine.private.state.assertPendingRecordZoneChanges([])
+        #expect(serverRecords().isEmpty)
+        try await userDatabase.read { db in
+          try #expect(RemindersList.find(1).fetchCount(db) == 1)
+          try #expect(Reminder.find(1).fetchOne(db)?.title == "Get milk")
+        }
+      }
+
       // * A list is synced.
       // * A second list ends up in the database without sync metadata (the triggers never saw it).
       // * The app switches to an empty CloudKit environment and calls 'reuploadAllRecords()'.

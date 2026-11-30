@@ -59,10 +59,12 @@
     // in-memory cache lost.
     private let parkedServerRecords = LockIsolated<[CKRecord.ID: CKRecord]>([:])
     // Records `reuploadAllRecords()` queued as new records whose save has not
-    // yet succeeded or merged. Such a save may collide with a record already
-    // on the server; a failure carrying that server record is merged instead
-    // of dropped. Lives on the instance, so it survives `stop()`/`start()`,
-    // but not a relaunch, after which a collision is handled as before.
+    // yet succeeded, merged or been dropped. Such a save may collide with a
+    // record already on the server; a failure carrying that server record is
+    // merged instead of dropped. A 'referenceViolation' on such a save never
+    // deletes the row: it is sent again while its parent is still marked, and
+    // dropped otherwise. Lives on the instance, so it survives `stop()`/
+    // `start()`, but not a relaunch, after which these are handled as before.
     private let reuploadedRecordIDs = LockIsolated<Set<CKRecord.ID>>([])
     // GRDB suspension tracking (see `DeferredStatePersistence`). Lock order:
     // `syncEngines` before `deferredState`, never the reverse, so that
@@ -1043,7 +1045,8 @@
     ///
     /// Every row whose record lives in the user's own zone is queued for upload as a new record,
     /// rows the sync engine has no metadata for included, and so is the zone itself. Parents are
-    /// sent before their children. A record that is already on the server merges with it the way
+    /// sent before their children, and a child that reaches the server before its parent is sent
+    /// again rather than deleted. A record that is already on the server merges with it the way
     /// any conflicting save does. Records in zones shared with the user are never uploaded into
     /// the user's own zone; rows the sync engine never tracked are queued in whatever zone their
     /// parent lives in. Nothing is ever deleted.
@@ -2382,6 +2385,9 @@
       }
       var droppedSaves: [DroppedSave: (count: Int, message: String)] = [:]
       func recordDroppedSave(_ record: CKRecord, _ error: CKError) {
+        // A dropped save is no longer on its way, so children 'reuploadAllRecords()' queued stop
+        // waiting for it (see 'referenceViolation' below).
+        reuploadedRecordIDs.withValue { _ = $0.remove(record.recordID) }
         droppedSaves[
           DroppedSave(recordType: record.recordType, code: error.code),
           default: (0, error.localizedDescription)
@@ -2397,6 +2403,23 @@
         {
           await upsertFromServerRecord(serverRecord)
           newPendingRecordZoneChanges.append(.saveRecord(failedRecord.recordID))
+          continue
+        }
+        // A save 'reuploadAllRecords()' queued that reached the server before its parent: never
+        // delete the row for it. While the parent's own reupload is still on its way, save both
+        // again. Otherwise (the parent's save was dropped, or it was saved and then deleted on
+        // the server) drop the child's save and keep the row, so it does not retry forever.
+        if error.code == .referenceViolation,
+          reuploadedRecordIDs.withValue({ $0.contains(failedRecord.recordID) })
+        {
+          if let parentRecordID = failedRecord.parent?.recordID,
+            reuploadedRecordIDs.withValue({ $0.contains(parentRecordID) })
+          {
+            newPendingRecordZoneChanges.append(.saveRecord(parentRecordID))
+            newPendingRecordZoneChanges.append(.saveRecord(failedRecord.recordID))
+          } else {
+            recordDroppedSave(failedRecord, error)
+          }
           continue
         }
         func clearServerRecord() async {
