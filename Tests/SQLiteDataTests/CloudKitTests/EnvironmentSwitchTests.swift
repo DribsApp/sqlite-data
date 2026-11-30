@@ -279,6 +279,91 @@
         }
       }
 
+      // * A list is synced, then edited locally, later.
+      // * 'reuploadAllRecords()' runs.
+      // * Before the list's save goes out, a fetch delivers the older copy the server holds.
+      // => The newer local edit survives the fetch and reaches the server.
+      @available(iOS 17, macOS 14, tvOS 17, watchOS 10, *)
+      @Test func reupload_thenOlderServerCopyFetched_keepsNewerLocalEdit() async throws {
+        try await userDatabase.userWrite { db in
+          try db.seed {
+            RemindersList(id: 1, title: "Personal")
+          }
+        }
+        try await syncEngine.processPendingRecordZoneChanges(scope: .private)
+
+        try await withDependencies {
+          $0.currentTime.now += 10
+        } operation: {
+          try await userDatabase.userWrite { db in
+            try RemindersList.find(1).update { $0.title = "Newer local" }.execute(db)
+          }
+        }
+        try await syncEngine.reuploadAllRecords()
+        try await syncEngine.metadatabase.read { db in
+          let metadata = try #require(
+            try SyncMetadata.find(RemindersList.recordID(for: 1)).fetchOne(db)
+          )
+          #expect(!metadata.hasLastKnownServerRecord)
+          let mergeBase = try #require(metadata._lastKnownServerRecordAllFields)
+          #expect(mergeBase._recordChangeTag == nil)
+          #expect(mergeBase.encryptedValues["title"] as? String == "Personal")
+        }
+
+        let olderServerCopy = try syncEngine.private.database.record(
+          for: RemindersList.recordID(for: 1)
+        )
+        await syncEngine.handleEvent(
+          .fetchedRecordZoneChanges(modifications: [olderServerCopy], deletions: []),
+          syncEngine: syncEngine.private
+        )
+        try await userDatabase.read { db in
+          try #expect(RemindersList.find(1).fetchOne(db)?.title == "Newer local")
+        }
+
+        try await syncEngine.processPendingDatabaseChanges(scope: .private)
+        try await syncEngine.processPendingRecordZoneChanges(scope: .private)
+
+        let listRecords = serverRecords().filter { $0.recordType == RemindersList.tableName }
+        #expect(listRecords.count == 1)
+        #expect(listRecords.first?.encryptedValues["title"] as? String == "Newer local")
+        try await userDatabase.read { db in
+          try #expect(RemindersList.find(1).fetchOne(db)?.title == "Newer local")
+        }
+      }
+
+      // * A list is synced, then edited locally, later.
+      // * 'reuploadAllRecords()' runs; the list's save collides with the older copy on the server.
+      // => The merge keeps the newer local edit, on the device and on the server.
+      @available(iOS 17, macOS 14, tvOS 17, watchOS 10, *)
+      @Test func reupload_localNewerThanServer_collisionKeepsLocalEdit() async throws {
+        try await userDatabase.userWrite { db in
+          try db.seed {
+            RemindersList(id: 1, title: "Personal")
+          }
+        }
+        try await syncEngine.processPendingRecordZoneChanges(scope: .private)
+
+        try await withDependencies {
+          $0.currentTime.now += 10
+        } operation: {
+          try await userDatabase.userWrite { db in
+            try RemindersList.find(1).update { $0.title = "Newer local" }.execute(db)
+          }
+        }
+        try await syncEngine.reuploadAllRecords()
+        try await syncEngine.processPendingDatabaseChanges(scope: .private)
+        try await syncEngine.processPendingRecordZoneChanges(scope: .private)
+        try await syncEngine.processPendingRecordZoneChanges(scope: .private)
+
+        let listRecords = serverRecords().filter { $0.recordType == RemindersList.tableName }
+        #expect(listRecords.count == 1)
+        #expect(listRecords.first?.encryptedValues["title"] as? String == "Newer local")
+        try await userDatabase.read { db in
+          try #expect(RemindersList.find(1).fetchOne(db)?.title == "Newer local")
+        }
+      }
+
       // * A list is synced.
       // * A second list ends up in the database without sync metadata (the triggers never saw it).
       // * The app switches to an empty CloudKit environment and calls 'reuploadAllRecords()'.

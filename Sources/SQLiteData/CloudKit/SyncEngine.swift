@@ -1070,28 +1070,34 @@
             }
             try open(table)
           }
-          // Forget what the old server said, so each record is sent as a new one, and touch the
-          // metadata so its triggers queue the save (or, while stopped, so 'start()' does).
-          try SyncMetadata
+          // Forget that each record is on the server, so it is sent as a new one (no change tag),
+          // but keep its field values as the merge base: a server copy fetched before the save
+          // goes out then still merges per field instead of overwriting newer local values.
+          // Touching the metadata lets its triggers queue the save (or, while stopped, 'start()').
+          let ownMetadata =
+            try SyncMetadata
             .where {
               $0.zoneName.eq(defaultZone.zoneID.zoneName)
                 && $0.ownerName.eq(defaultZone.zoneID.ownerName)
                 && !$0._isDeleted
             }
-            .update { $0.setLastKnownServerRecord(nil) }
-            .execute(db)
-        }
-        let recordIDs =
-          try SyncMetadata
-          .where {
-            $0.zoneName.eq(defaultZone.zoneID.zoneName)
-              && $0.ownerName.eq(defaultZone.zoneID.ownerName)
-              && !$0._isDeleted
+            .select { ($0.recordName, $0._lastKnownServerRecordAllFields) }
+            .fetchAll(db)
+          for (recordName, allFields) in ownMetadata {
+            let mergeBase = allFields?.copyWithoutSystemFields()
+            try SyncMetadata
+              .where { $0.recordName.eq(recordName) }
+              .update {
+                $0.lastKnownServerRecord = #bind(nil)
+                $0._lastKnownServerRecordAllFields = #bind(mergeBase)
+              }
+              .execute(db)
           }
-          .select(\.recordName)
-          .fetchAll(db)
-          .map { CKRecord.ID(recordName: $0, zoneID: defaultZone.zoneID) }
-        reuploadedRecordIDs.withValue { $0.formUnion(recordIDs) }
+          let recordIDs = ownMetadata.map {
+            CKRecord.ID(recordName: $0.0, zoneID: defaultZone.zoneID)
+          }
+          reuploadedRecordIDs.withValue { $0.formUnion(recordIDs) }
+        }
       }
       syncEngines.withValue {
         $0.private?.state.add(pendingDatabaseChanges: [.saveZone(defaultZone)])

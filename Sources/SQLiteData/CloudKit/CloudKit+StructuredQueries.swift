@@ -148,6 +148,21 @@
 
   @available(macOS 13, iOS 16, tvOS 16, watchOS 9, *)
   extension CKRecord {
+    /// A new record with this record's ID, type, field values (with their per-field modification
+    /// times) and assets, but none of its system fields: no change tag, so saving it creates the
+    /// record on the server rather than updating a known one.
+    func copyWithoutSystemFields() -> CKRecord {
+      let copy = CKRecord(recordType: recordType, recordID: recordID)
+      for key in encryptedValues.allKeys() {
+        copy.encryptedValues[key] = encryptedValues[key]
+      }
+      for key in allKeys() {
+        guard let asset = self[key] as? CKAsset else { continue }
+        copy[key] = asset
+      }
+      return copy
+    }
+
     func hasSet(key: String) -> Bool {
       self.encryptedValues["\(CKRecord.userModificationTimeKey)_\(key)"] != nil
     }
