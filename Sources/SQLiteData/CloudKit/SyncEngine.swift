@@ -58,6 +58,12 @@
     // relaunch mid-sync falls back to the server fetch for whatever this
     // in-memory cache lost.
     private let parkedServerRecords = LockIsolated<[CKRecord.ID: CKRecord]>([:])
+    // Records `reuploadAllRecords()` queued as new records whose save has not
+    // yet succeeded or merged. Such a save may collide with a record already
+    // on the server; a failure carrying that server record is merged instead
+    // of dropped. Lives on the instance, so it survives `stop()`/`start()`,
+    // but not a relaunch, after which a collision is handled as before.
+    private let reuploadedRecordIDs = LockIsolated<Set<CKRecord.ID>>([])
     // GRDB suspension tracking (see `DeferredStatePersistence`). Lock order:
     // `syncEngines` before `deferredState`, never the reverse, so that
     // `stop()`/`start()` swap the engines and drop what the old ones
@@ -1008,6 +1014,7 @@
     /// > logs out or changes.
     public func deleteLocalData() async throws {
       stop()
+      reuploadedRecordIDs.setValue([])
       try tearDownSyncEngine()
       await withErrorReporting(.sqliteDataCloudKitFailure) {
         try await userDatabase.write { db in
@@ -1023,6 +1030,71 @@
         }
       }
       try await start()
+    }
+
+    /// Uploads every row of the user's own zone to CloudKit again.
+    ///
+    /// Use this after the app switched CloudKit environments, for example when a TestFlight build
+    /// (Production) replaces an Xcode build (Development) on the same device, or any time the
+    /// user's own zone on the server may be missing records the device believes are there.
+    /// Without it, the local metadata still says those records are on the server, so an edit
+    /// uploads only the edited record, and a child whose parent is missing on the server is
+    /// rejected and deleted locally.
+    ///
+    /// Every row whose record lives in the user's own zone is queued for upload as a new record,
+    /// rows the sync engine has no metadata for included, and so is the zone itself. Parents are
+    /// sent before their children. A record that is already on the server merges with it the way
+    /// any conflicting save does. Records in zones shared with the user are left alone, and
+    /// nothing is ever deleted.
+    ///
+    /// If the sync engine is stopped, the uploads are sent once it starts.
+    public func reuploadAllRecords() async throws {
+      try await userDatabase.write { db in
+        try $_isSynchronizingChanges.withValue(false) {
+          // Rows the triggers never saw: touching them creates their metadata and queues a save,
+          // the way 'start()' does for a table added to sync.
+          for table in tables {
+            func open<T>(_: some SynchronizableTable<T>) throws {
+              try #sql(
+                """
+                UPDATE \(T.self) SET \(quote: T.primaryKey.name) = \(quote: T.primaryKey.name)
+                WHERE NOT EXISTS (
+                  SELECT 1 FROM \(SyncMetadata.self)
+                  WHERE \(SyncMetadata.columns.recordType) = \(bind: T.tableName)
+                  AND \(SyncMetadata.columns.recordPrimaryKey) = \(T.columns.primaryKey)
+                )
+                """
+              )
+              .execute(db)
+            }
+            try open(table)
+          }
+          // Forget what the old server said, so each record is sent as a new one, and touch the
+          // metadata so its triggers queue the save (or, while stopped, so 'start()' does).
+          try SyncMetadata
+            .where {
+              $0.zoneName.eq(defaultZone.zoneID.zoneName)
+                && $0.ownerName.eq(defaultZone.zoneID.ownerName)
+                && !$0._isDeleted
+            }
+            .update { $0.setLastKnownServerRecord(nil) }
+            .execute(db)
+        }
+        let recordIDs =
+          try SyncMetadata
+          .where {
+            $0.zoneName.eq(defaultZone.zoneID.zoneName)
+              && $0.ownerName.eq(defaultZone.zoneID.ownerName)
+              && !$0._isDeleted
+          }
+          .select(\.recordName)
+          .fetchAll(db)
+          .map { CKRecord.ID(recordName: $0, zoneID: defaultZone.zoneID) }
+        reuploadedRecordIDs.withValue { $0.formUnion(recordIDs) }
+      }
+      syncEngines.withValue {
+        $0.private?.state.add(pendingDatabaseChanges: [.saveZone(defaultZone)])
+      }
     }
 
     @DatabaseFunction(
@@ -2284,6 +2356,7 @@
       for savedRecord in savedRecords {
         await refreshLastKnownServerRecord(savedRecord)
       }
+      reuploadedRecordIDs.withValue { $0.subtract(savedRecords.map(\.recordID)) }
 
       var newPendingRecordZoneChanges: [CKSyncEngine.PendingRecordZoneChange] = []
       var newPendingDatabaseChanges: [CKSyncEngine.PendingDatabaseChange] = []
@@ -2309,6 +2382,16 @@
       }
       var quotaBlockedSaves: [CKRecord] = []
       for (failedRecord, error) in failedRecordSaves {
+        // A save 'reuploadAllRecords()' sent as a new record that collided with one already on
+        // the server: merge with it and save again, whichever error the collision drew.
+        if error.code == .serverRecordChanged || error.code == .serverRejectedRequest,
+          let serverRecord = error.serverRecord,
+          reuploadedRecordIDs.withValue({ $0.remove(failedRecord.recordID) != nil })
+        {
+          await upsertFromServerRecord(serverRecord)
+          newPendingRecordZoneChanges.append(.saveRecord(failedRecord.recordID))
+          continue
+        }
         func clearServerRecord() async {
           await withErrorReporting(.sqliteDataCloudKitFailure) {
             try await userDatabase.write { db in
