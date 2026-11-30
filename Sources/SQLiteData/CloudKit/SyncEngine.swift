@@ -1044,8 +1044,9 @@
     /// Every row whose record lives in the user's own zone is queued for upload as a new record,
     /// rows the sync engine has no metadata for included, and so is the zone itself. Parents are
     /// sent before their children. A record that is already on the server merges with it the way
-    /// any conflicting save does. Records in zones shared with the user are left alone, and
-    /// nothing is ever deleted.
+    /// any conflicting save does. Records in zones shared with the user are never uploaded into
+    /// the user's own zone; rows the sync engine never tracked are queued in whatever zone their
+    /// parent lives in. Nothing is ever deleted.
     ///
     /// If the sync engine is stopped, the uploads are sent once it starts.
     public func reuploadAllRecords() async throws {

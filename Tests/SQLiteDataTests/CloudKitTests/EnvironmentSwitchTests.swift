@@ -183,6 +183,44 @@
         }
       }
 
+      // * A list is synced; the app switches to an empty environment and calls 'reuploadAllRecords()'.
+      // * The first save fails with 'zoneNotFound'; the zone is then created.
+      // * Before the save is retried, another device saves the same list, later, to the new server.
+      // => The retried save still merges: one list, the newer title on both sides, nothing dropped.
+      @available(iOS 17, macOS 14, tvOS 17, watchOS 10, *)
+      @Test func reupload_zoneNotFoundThenCollision_stillMerges() async throws {
+        try await userDatabase.userWrite { db in
+          try db.seed {
+            RemindersList(id: 1, title: "Personal")
+          }
+        }
+        try await syncEngine.processPendingRecordZoneChanges(scope: .private)
+
+        switchToEmptyEnvironment()
+        try await syncEngine.reuploadAllRecords()
+        try await syncEngine.processPendingRecordZoneChanges(scope: .private)
+        #expect(serverRecords().isEmpty)
+        try await syncEngine.processPendingDatabaseChanges(scope: .private)
+
+        let otherDeviceRecord = CKRecord(
+          recordType: RemindersList.tableName,
+          recordID: RemindersList.recordID(for: 1)
+        )
+        otherDeviceRecord.setValue(1, forKey: "id", at: now + 1)
+        otherDeviceRecord.setValue("Family", forKey: "title", at: now + 1)
+        _ = try syncEngine.modifyRecords(scope: .private, saving: [otherDeviceRecord])
+
+        try await syncEngine.processPendingRecordZoneChanges(scope: .private)
+        try await syncEngine.processPendingRecordZoneChanges(scope: .private)
+
+        let listRecords = serverRecords().filter { $0.recordType == RemindersList.tableName }
+        #expect(listRecords.count == 1)
+        #expect(listRecords.first?.encryptedValues["title"] as? String == "Family")
+        try await userDatabase.read { db in
+          try #expect(RemindersList.find(1).fetchOne(db)?.title == "Family")
+        }
+      }
+
       // * A list is synced, changed on the server, and merged by 'reuploadAllRecords()'.
       // * Later the row's save is again a new record colliding with the server's.
       // => That rejection is handled as before the reupload: the save is dropped and reported.
