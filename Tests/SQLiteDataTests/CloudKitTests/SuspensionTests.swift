@@ -85,6 +85,37 @@
 
   let resumingActivity = ResumingActivity()
 
+  /// Like the host's hold around every event: the first open activity resumes
+  /// the database, the last one to finish suspends it. While `isHolding` is
+  /// off it does nothing, like a hold whose background assertion was refused.
+  final class HoldingActivity: SyncEngineActivity {
+    let isHolding = LockIsolated(false)
+    let open = LockIsolated(0)
+    let retriesFinished = LockIsolated(0)
+    func run<T: Sendable>(_ name: String, _ work: @Sendable () async -> T) async -> T {
+      guard isHolding.value else { return await work() }
+      let isFirst = open.withValue {
+        $0 += 1
+        return $0 == 1
+      }
+      if isFirst {
+        NotificationCenter.default.post(name: Database.resumeNotification, object: nil)
+      }
+      let result = await work()
+      let isLast = open.withValue {
+        $0 -= 1
+        return $0 == 0
+      }
+      if isLast {
+        NotificationCenter.default.post(name: Database.suspendNotification, object: nil)
+      }
+      if name == "retryAfterResume" { retriesFinished.withValue { $0 += 1 } }
+      return result
+    }
+  }
+
+  let holdingActivity = HoldingActivity()
+
   extension BaseCloudKitTests {
     @MainActor
     @Suite(.serialized, .taskLocal($syncEngineActivity, recordingActivity))
@@ -553,6 +584,55 @@
             try await Task.sleep(for: .milliseconds(10))
           }
           #expect(resumingActivity.retries.value == 1)
+        }
+      }
+
+      @MainActor
+      @Suite(
+        .serialized,
+        .taskLocal($observesSuspensionNotifications, true),
+        .taskLocal($syncEngineActivity, holdingActivity)
+      )
+      final class SuspensionResumeInsideEventTests: BaseCloudKitTests, @unchecked Sendable {
+        /// The host's hold resumes the database at the start of an event, from
+        /// inside the delegate callback. The retry that resume starts must not
+        /// inherit the callback: `CKSyncEngine.fetchChanges` traps there
+        /// (Dribs 1.10.0, background launches).
+        @available(iOS 17, macOS 14, tvOS 17, watchOS 10, *)
+        @Test func retryStartedByAResumeInsideAnEventDoesNotRecurseIntoTheEngine() async throws {
+          holdingActivity.isHolding.setValue(false)
+          holdingActivity.retriesFinished.setValue(0)
+          NotificationCenter.default.post(name: Database.suspendNotification, object: nil)
+          defer {
+            holdingActivity.isHolding.setValue(false)
+            syncEngine.stop()
+            NotificationCenter.default.post(name: Database.resumeNotification, object: nil)
+          }
+          let record = CKRecord(
+            recordType: RemindersList.tableName,
+            recordID: RemindersList.recordID(for: 1)
+          )
+          record.setValue(1, forKey: "id", at: now)
+          record.setValue("Personal", forKey: "title", at: now)
+          // No hold (its assertion was refused): the batch is deferred.
+          await withKnownIssue(isIntermittent: true) {
+            await syncEngine.handleEvent(
+              .fetchedRecordZoneChanges(modifications: [record], deletions: []),
+              syncEngine: syncEngine.private
+            )
+          } matching: { isSuspensionIssue($0) }
+
+          // The next event's hold resumes the database inside the callback.
+          holdingActivity.isHolding.setValue(true)
+          await $_isInsideMockSyncEngineEvent.withValue(true) {
+            await syncEngine.handleEvent(.willFetchChanges, syncEngine: syncEngine.private)
+          }
+          let deadline = ContinuousClock.now + .seconds(15)
+          while holdingActivity.retriesFinished.value == 0, ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(10))
+          }
+          #expect(holdingActivity.retriesFinished.value == 1)
+          #expect(try await userDatabase.read { try RemindersList.all.fetchCount($0) } == 1)
         }
       }
 
