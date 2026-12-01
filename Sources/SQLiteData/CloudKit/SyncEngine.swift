@@ -1554,7 +1554,14 @@
       // Retry inside CKSyncEngine's own serial event delivery: a fetch
       // brackets itself with will/didFetchChanges events, and every event
       // retries its scope's unapplied events first.
-      Task { [weak self] in
+      //
+      // Detached: the resume usually comes from the host's hold opening at
+      // the start of an event, so this runs inside a CKSyncEngine delegate
+      // callback. A child `Task` would inherit the callback's task-locals,
+      // and `CKSyncEngine.fetchChanges` traps on that as recursion ("cannot
+      // guarantee serial delegate callbacks if you recurse. Try a detached
+      // Task instead"). Dribs 1.10.0 crashed this way on background launches.
+      Task.detached { [weak self] in
         guard let self else { return }
         defer { self.isRetryingAfterResume.setValue(false) }
         await self.withActivity("retryAfterResume") {

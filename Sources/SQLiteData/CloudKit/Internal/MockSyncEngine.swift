@@ -32,6 +32,7 @@
     }
 
     package func fetchChanges(_ options: CKSyncEngine.FetchChangesOptions) async throws {
+      reportIfRecursing("fetchChanges")
       let modifications: [CKRecord]
       let zoneIDs: [CKRecordZone.ID]
       switch options.scope {
@@ -78,13 +79,16 @@
         changeTag = modifications.compactMap(\._recordChangeTag).max() ?? changeTag
       }
 
-      await parentSyncEngine.handleEvent(
-        .fetchedRecordZoneChanges(modifications: modifications, deletions: deletions),
-        syncEngine: self
-      )
+      await $_isInsideMockSyncEngineEvent.withValue(true) {
+        await parentSyncEngine.handleEvent(
+          .fetchedRecordZoneChanges(modifications: modifications, deletions: deletions),
+          syncEngine: self
+        )
+      }
     }
 
     package func sendChanges(_ options: CKSyncEngine.SendChangesOptions) async throws {
+      reportIfRecursing("sendChanges")
 
       if !parentSyncEngine.syncEngine(for: database.databaseScope).state.pendingDatabaseChanges
         .isEmpty
@@ -134,7 +138,27 @@
     package func cancelOperations() async {
       _cancelOperationsCount.withValue { $0 += 1 }
     }
+
+    /// `CKSyncEngine` traps when `fetchChanges` or `sendChanges` runs inside
+    /// one of its delegate callbacks, or in a `Task` created there, which
+    /// inherits the callback's task-locals: "cannot guarantee serial delegate
+    /// callbacks if you recurse. Try a detached Task instead". The mock
+    /// reports it instead.
+    private func reportIfRecursing(_ method: String) {
+      guard _isInsideMockSyncEngineEvent else { return }
+      reportIssue(
+        """
+        CKSyncEngine.\(method) called inside a delegate callback, or in a Task created \
+        there. A real CKSyncEngine traps here; use a detached Task instead.
+        """
+      )
+    }
   }
+
+  /// Set while the mock delivers an event, as `CKSyncEngine` marks the task
+  /// running its delegate callbacks. A test delivering an event by hand sets
+  /// it to stand in for the real engine.
+  @TaskLocal package var _isInsideMockSyncEngineEvent = false
 
   @available(iOS 17, macOS 14, tvOS 17, watchOS 10, *)
   package final class MockSyncEngineState: CKSyncEngineStateProtocol {
